@@ -1,0 +1,52 @@
+# Python and packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Local environments and dependency exports
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+*.lock
+*.lock.*
+poetry.toml
+.pdm.toml
+environment.local.*
+
+# Development tools and temporary files
+.cache/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.tox/
+.coverage*
+htmlcov/
+.ipynb_checkpoints/
+.idea/
+.vscode/
+.work/
+
+# Training outputs and model weights
+logs/
+lightning_logs/
+checkpoints/
+*.log
+*.pid
+*.ckpt
+*.pth
+*.pt
+*.bin
+
+# Keep preparation scripts, excluding local datasets and their symlinks.
+/data/*
+!/data/*.py
+*.tar
+*.tar.gz
+*.zip
+*.7z
