@@ -23,6 +23,10 @@ bash train_movie.sh
 bash set_prediction/train.sh /path/to/run
 ```
 
+**Set Prediction**
+
+For questions about set prediction experiments, please contact [theqianwang (Priqin Xu)](https://github.com/theqianwang).
+
 **Acknowledgments**
 
 Our code and dataset download/preparation are based on [SlotContrast](https://github.com/martius-lab/slotcontrast). We thank the authors for making their work available.
