@@ -1,6 +1,8 @@
 """Checks for frozen-slot COCO probes and their checkpoint interface."""
 
+import json
 import os
+import random
 import subprocess
 import sys
 import textwrap
@@ -122,7 +124,280 @@ def test_metrics_match_perfect_predictions_across_uneven_batches():
         num_classes=4,
         max_batches=0,
     )
-    assert metrics == {"top1_macro": 1.0, "top5_macro": 1.0, "r2x": 1.0, "r2y": 1.0}
+    assert metrics == {
+        "num_images_total": 5,
+        "num_images_valid": 5,
+        "num_images_skipped": 0,
+        "top1_macro": 1.0,
+        "top5_macro": 1.0,
+        "r2x": 1.0,
+        "r2y": 1.0,
+    }
+
+
+def _more_objects_than_slots():
+    logits = torch.tensor([[4.0, -4.0, -4.0, -4.0], [-4.0, -4.0, 4.0, -4.0]])
+    coords = torch.tensor([[0.1, 0.1], [0.9, 0.9]])
+    images = torch.cat([logits, coords], dim=-1).unsqueeze(0)
+    target = {
+        "classes": torch.tensor([0, 1, 2]),
+        "coords": torch.tensor([[0.1, 0.1], [0.5, 0.5], [0.9, 0.9]]),
+        "areas": torch.tensor([100, 50, 1]),
+    }
+    return images, [target]
+
+
+def test_matching_keeps_small_objects_when_targets_outnumber_slots():
+    # The smallest object is predicted exactly; the middle-sized object has no matching slot.
+    loader = [_more_objects_than_slots()]
+    device = torch.device("cpu")
+    mean, std = torch.zeros(2), torch.ones(2)
+    metrics = prediction.evaluate_metrics(
+        nn.Identity(),
+        IdentityProbe(),
+        loader,
+        mean,
+        std,
+        device=device,
+        num_classes=4,
+        max_batches=0,
+    )
+    assert metrics["top1_macro"] == metrics["r2x"] == metrics["r2y"] == 1.0
+    val_sum, val_count = prediction.eval_val_loss_sum_count(
+        nn.Identity(),
+        IdentityProbe(),
+        loader,
+        mean,
+        std,
+        device=device,
+        max_batches=0,
+    )
+    assert val_count == 1
+    assert val_sum < 0.002
+
+
+def test_training_supervises_small_matched_objects_instead_of_largest_k(tmp_path):
+    images, targets = _more_objects_than_slots()
+    slots = torch.eye(2).unsqueeze(0)
+    probe = prediction.LinearProbe(2, num_classes=4)
+    with torch.no_grad():
+        probe.cls.weight.copy_(images[0, :, :4].T)
+        probe.cls.bias.zero_()
+        probe.xy.weight.copy_(images[0, :, 4:].T)
+        probe.xy.bias.zero_()
+    initial_small_object_weight = float(probe.cls.weight[2, 1].item())
+    prediction.train_probe(
+        slot_model=nn.Identity(),
+        probe=probe,
+        loader_train=[(slots, targets)],
+        loader_val=[(slots, targets)],
+        train_sampler=None,
+        mean_xy=torch.zeros(2),
+        std_xy=torch.ones(2),
+        device=torch.device("cpu"),
+        max_steps=1,
+        log_every=1,
+        val_every=1,
+        val_batches=0,
+        learning_rate=1e-3,
+        out_path=str(tmp_path / "probe.pth"),
+    )
+    assert probe.cls.weight[2, 1].item() > initial_small_object_weight
+
+
+def test_metrics_count_empty_images_without_replacing_them():
+    images, targets = _perfect_batch([0, 1])
+    targets[1] = {
+        "classes": torch.empty(0, dtype=torch.long),
+        "coords": torch.empty(0, 2),
+        "areas": torch.empty(0, dtype=torch.long),
+    }
+    metrics = prediction.evaluate_metrics(
+        nn.Identity(),
+        IdentityProbe(),
+        [(images, targets)],
+        torch.zeros(2),
+        torch.ones(2),
+        device=torch.device("cpu"),
+        num_classes=4,
+        max_batches=0,
+    )
+    assert metrics["num_images_total"] == 2
+    assert metrics["num_images_valid"] == metrics["num_images_skipped"] == 1
+    assert metrics["top1_macro"] == 1.0
+
+
+def test_training_dataset_retries_images_with_no_visible_objects(tmp_path):
+    annotations = tmp_path / "annotations"
+    annotations.mkdir()
+    images = tmp_path / "train2017"
+    images.mkdir()
+    for index, color in [(1, 0), (2, 255)]:
+        Image.fromarray(np.full((224, 448, 3), color, dtype=np.uint8)).save(images / f"{index}.png")
+    (annotations / "instances_train2017.json").write_text(
+        json.dumps(
+            {
+                "images": [
+                    {"id": index, "file_name": f"{index}.png", "height": 224, "width": 448}
+                    for index in (1, 2)
+                ],
+                "categories": [{"id": 1, "name": "person"}],
+                "annotations": [
+                    {
+                        "id": index,
+                        "image_id": index,
+                        "category_id": 1,
+                        "iscrowd": 0,
+                        "area": width * 64,
+                        "bbox": [left, 80, width, 64],
+                        "segmentation": [[left, 80, left + width, 80, left + width, 144, left, 144]],
+                    }
+                    for index, left, width in [(1, 20, 60), (2, 160, 32)]
+                ],
+            }
+        )
+    )
+    kwargs = dict(
+        coco_root=str(tmp_path),
+        split="train",
+        year="2017",
+        image_size=224,
+        img_ids=[1, 2],
+        take_topk=0,
+        cap_to_K=0,
+        ignore_overlaps=True,
+        min_area=1,
+    )
+    train = prediction.COCOPropertyDataset(**kwargs, retry=20)
+    validation = prediction.COCOPropertyDataset(**kwargs, retry=1)
+    train_image, train_target = train[0]
+    expected_image, expected_target = train[1]
+    validation_image, validation_target = validation[0]
+    torch.testing.assert_close(train_image, expected_image)
+    torch.testing.assert_close(train_target["coords"], expected_target["coords"])
+    assert train_target["classes"].tolist() == [0]
+    assert validation_target["classes"].numel() == 0
+    assert not torch.equal(validation_image, expected_image)
+
+
+@pytest.mark.parametrize("world_size,per_rank", [(1, 64), (2, 32), (4, 16)])
+def test_global_batch_size_is_preserved_across_gpu_counts(world_size, per_rank):
+    assert prediction._per_rank_batch_size(64, world_size) == per_rank
+
+
+@pytest.mark.parametrize("global_batch,world_size", [(0, 1), (64, 0), (64, 3)])
+def test_invalid_global_batch_sizes_fail_before_training(global_batch, world_size):
+    with pytest.raises(ValueError):
+        prediction._per_rank_batch_size(global_batch, world_size)
+
+
+def test_default_frozen_extractor_uses_one_fp32_batch_without_autocast(monkeypatch):
+    batches = []
+
+    class Encoder(nn.Module):
+        def forward(self, images):
+            batches.append((len(images), images.dtype))
+            return {"features": images.mean(dim=(-2, -1))}
+
+    class Initializer(nn.Module):
+        def forward(self, batch_size):
+            return torch.zeros(batch_size, 2, 3)
+
+    class Processor(nn.Module):
+        def forward(self, initial, features):
+            return {"state": features.unsqueeze(-2) + initial.unsqueeze(1)}
+
+    def reject_autocast(*args, **kwargs):
+        raise AssertionError("The August slot extractor must not enable mixed precision.")
+
+    monkeypatch.setattr(torch.cuda.amp, "autocast", reject_autocast)
+    model = nn.Module()
+    model.encoder, model.initializer, model.processor = Encoder(), Initializer(), Processor()
+    model.input_key, model.expected_input_dims = "video", 5
+    extractor = prediction.FrozenSlotExtractor(model).eval()
+    images = torch.randn(20, 3, 4, 4)
+    slots = prediction.extract_slots(extractor, images)
+    assert batches == [(20, torch.float32)]
+    assert slots.dtype == torch.float32
+    torch.testing.assert_close(slots[:, 0], images.mean(dim=(-2, -1)))
+    torch.testing.assert_close(slots[:, 1], slots[:, 0])
+
+
+def test_main_preserves_august_image_selection_and_training_retries(monkeypatch):
+    datasets = []
+
+    class FakeCOCO:
+        def __init__(self, path):
+            ids = [6, 1, 8, 3, 7, 2, 5, 4] if "instances_train" in path else [13, 10, 12, 11]
+            self.imgs = {image_id: {} for image_id in ids}
+            # Images without annotations still belong to the original sampling pool.
+            self.anns = {
+                image_id: {"image_id": image_id, "category_id": 1, "area": 1, "iscrowd": 0}
+                for image_id in ids[:3]
+            }
+
+    class FakeDataset(torch.utils.data.Dataset):
+        def __init__(self, **kwargs):
+            self.ids = kwargs["img_ids"]
+            datasets.append(kwargs)
+
+        def __len__(self):
+            return len(self.ids)
+
+        def __getitem__(self, index):
+            return torch.zeros(2, 3), {
+                "classes": torch.tensor([0]),
+                "coords": torch.tensor([[0.5, 0.5]]),
+                "areas": torch.tensor([1]),
+            }
+
+    class ProbeStarted(Exception):
+        pass
+
+    def stop_at_training(**kwargs):
+        raise ProbeStarted
+
+    def loader_without_workers(*args, **kwargs):
+        kwargs["num_workers"] = 0
+        return torch.utils.data.DataLoader(*args, **kwargs)
+
+    monkeypatch.setattr(prediction, "COCO", FakeCOCO)
+    monkeypatch.setattr(prediction, "COCOPropertyDataset", FakeDataset)
+    monkeypatch.setattr(prediction, "DataLoader", loader_without_workers)
+    monkeypatch.setattr(prediction, "load_frozen_slot_extractor", lambda *a, **kw: nn.Identity())
+    monkeypatch.setattr(prediction, "train_probe", stop_at_training)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "set_prediction_coco.py",
+            "--settings",
+            "settings.yaml",
+            "--ckpt",
+            "model.ckpt",
+            "--coco_root",
+            "/unused",
+            "--device",
+            "cpu",
+            "--train_size",
+            "2",
+            "--val_size",
+            "1",
+            "--num_workers",
+            "0",
+            "--allobj",
+        ],
+    )
+    with pytest.raises(ProbeStarted):
+        prediction.main()
+    expected_train = list(range(1, 9))
+    random.Random(123).shuffle(expected_train)
+    expected_test = list(range(10, 14))
+    random.Random(124).shuffle(expected_test)
+    assert datasets[0]["img_ids"] == expected_train[:2]
+    assert datasets[1]["img_ids"] == expected_train[2:3]
+    assert datasets[2]["img_ids"] == expected_test
+    assert [dataset["retry"] for dataset in datasets] == [20, 1, 1]
 
 
 @pytest.mark.parametrize("size,world_size", [(5, 2), (2, 4), (0, 3)])
@@ -256,6 +531,8 @@ DISTRIBUTED_WORKER = textwrap.dedent(
         )
         assert metrics["top1_macro"] == metrics["top5_macro"] == 1.0
         assert metrics["r2x"] == metrics["r2y"] == (1.0 if size > 1 else 0.0)
+        assert metrics["num_images_total"] == metrics["num_images_valid"] == size
+        assert metrics["num_images_skipped"] == 0
     dist.destroy_process_group()
     """
 )

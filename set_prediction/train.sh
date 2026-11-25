@@ -6,6 +6,10 @@ usage() {
 Usage: bash set_prediction/train.sh MODEL_RUN_DIR [probe arguments ...]
 
 Train a COCO property prediction probe on a frozen DynaProto model.
+Defaults follow the August rerun: 15,000 steps, global batch 64, seed 123,
+FP32 slot extraction without microbatches, and all objects participating in
+Hungarian matching. Use 10,000 train2017 images to train the probe, another
+1,000 to select its checkpoint, and all val2017 images for final evaluation.
 MODEL_RUN_DIR supplies final_settings.yaml (or settings.yaml) and
 checkpoints/final.ckpt. Set CHECKPOINT_PATH to select another checkpoint.
 Alternatively, provide SETTINGS_PATH and CHECKPOINT_PATH without MODEL_RUN_DIR.
@@ -144,6 +148,7 @@ ARGS=(
   --coco_root "$DATA_PATH"
   --year 2017
   --image_size 518
+  --seed 123
   --train_split train
   --val_split train
   --test_split val
@@ -151,11 +156,11 @@ ARGS=(
   --val_size 1000
   --test_size 0
   --batch_size 64
-  --slot_microbatch 16
+  --slot_microbatch 0
   --num_workers 4
   --probe_type mlp
   --probe_hidden 256
-  --max_steps 3000
+  --max_steps 15000
   --learning_rate 0.001
   --log_every 50
   --val_every 200
@@ -164,7 +169,7 @@ ARGS=(
   --ignore_overlaps 1
   --min_area 1
   --allobj
-  --cap_to_K 20
+  --cap_to_K 0
   --out "$OUTPUT_PATH"
   "${PROBE_ARGS[@]}"
 )

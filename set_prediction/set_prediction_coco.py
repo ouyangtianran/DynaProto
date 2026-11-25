@@ -7,6 +7,8 @@ This script:
 - Trains a probe to predict a *set* of (category, x, y) using Hungarian matching.
 
 Supports single-GPU and torchrun/DDP.
+Defaults match the August rerun: 15,000 steps, global batch 64, all objects,
+and FP32 slot extraction on 10k train / 1k held-out / full COCO validation.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from omegaconf import OmegaConf
 from PIL import Image
 from pycocotools.coco import COCO
 from scipy.optimize import linear_sum_assignment
@@ -34,7 +37,7 @@ from torch.utils.data.distributed import DistributedSampler
 from torchvision.transforms import functional as TF
 from torchvision.transforms.functional import InterpolationMode
 
-from dynaproto import configuration, models
+from dynaproto import models
 
 # COCO mapping used in many probing scripts:
 # CAT_LIST.index(category_id) gives 0..80, where 0 is reserved for background.
@@ -162,6 +165,20 @@ def _setup_distributed(device: torch.device) -> torch.device:
     return device
 
 
+def _per_rank_batch_size(global_batch_size: int, world_size: int) -> int:
+    global_batch_size = int(global_batch_size)
+    world_size = int(world_size)
+    if global_batch_size <= 0:
+        raise ValueError(f"Global batch size must be positive, got {global_batch_size}")
+    if world_size <= 0:
+        raise ValueError(f"World size must be positive, got {world_size}")
+    if global_batch_size % world_size != 0:
+        raise ValueError(
+            f"Global batch size {global_batch_size} must be divisible by world size {world_size}"
+        )
+    return global_batch_size // world_size
+
+
 @dataclass(frozen=True)
 class ObjectTarget:
     classes: torch.Tensor  # [N] long in [0..79]
@@ -285,6 +302,7 @@ class COCOPropertyDataset(Dataset):
         cap_to_K: int,
         ignore_overlaps: bool,
         min_area: int,
+        retry: int = 1,
         coco: Optional[COCO] = None,
     ):
         super().__init__()
@@ -296,6 +314,7 @@ class COCOPropertyDataset(Dataset):
         self.cap_to_K = int(cap_to_K)
         self.ignore_overlaps = bool(ignore_overlaps)
         self.min_area = int(min_area)
+        self.retry = int(retry)
 
         ann_file = os.path.join(coco_root, "annotations", f"instances_{split}{self.year}.json")
         if not os.path.isfile(ann_file):
@@ -342,35 +361,42 @@ class COCOPropertyDataset(Dataset):
         return Image.fromarray(inst_mask), Image.fromarray(seg_mask), Image.fromarray(ignore_mask)
 
     def __getitem__(self, index: int):
-        img_id = int(self.ids[index])
-        meta = self.coco.loadImgs(img_id)[0]
-        img = Image.open(os.path.join(self.img_dir, meta["file_name"])).convert("RGB")
-        mi_pil, mc_pil, mg_pil = self._build_masks(img_id)
-        img_t, mi, mc, mg = deterministic_transform(
-            img,
-            mi_pil,
-            mc_pil,
-            mg_pil,
-            image_size=self.image_size,
-        )
+        last_img_t: Optional[torch.Tensor] = None
+        for _ in range(max(1, self.retry)):
+            img_id = int(self.ids[index])
+            meta = self.coco.loadImgs(img_id)[0]
+            img = Image.open(os.path.join(self.img_dir, meta["file_name"])).convert("RGB")
+            mi_pil, mc_pil, mg_pil = self._build_masks(img_id)
+            img_t, mi, mc, mg = deterministic_transform(
+                img,
+                mi_pil,
+                mc_pil,
+                mg_pil,
+                image_size=self.image_size,
+            )
+            last_img_t = img_t
 
-        tgt = masks_to_properties(
-            mi,
-            mc,
-            mg,
-            take_topk=self.take_topk,
-            cap_to_K=self.cap_to_K,
-            ignore_overlaps=self.ignore_overlaps,
-            min_area=self.min_area,
-        )
-        if tgt is not None:
-            return img_t, tgt.as_dict()
+            tgt = masks_to_properties(
+                mi,
+                mc,
+                mg,
+                take_topk=self.take_topk,
+                cap_to_K=self.cap_to_K,
+                ignore_overlaps=self.ignore_overlaps,
+                min_area=self.min_area,
+            )
+            if tgt is not None:
+                return img_t, tgt.as_dict()
+            index = (index + 1) % len(self.ids)
 
-        return img_t, {
+        if last_img_t is None:
+            raise RuntimeError("COCOPropertyDataset has no image to return")
+        target = {
             "classes": torch.zeros(0, dtype=torch.long),
             "coords": torch.zeros(0, 2, dtype=torch.float32),
             "areas": torch.zeros(0, dtype=torch.long),
         }
+        return last_img_t, target
 
 
 def collate_varlen(batch):
@@ -442,31 +468,10 @@ def hungarian_match_and_loss(
     return loss_cls + loss_xy, (row, col)
 
 
-def _cap_target_to_K(tgt: Dict[str, torch.Tensor], K: int) -> Dict[str, torch.Tensor]:
-    if K <= 0:
-        return tgt
-    classes = tgt["classes"]
-    coords = tgt["coords"]
-    if classes.numel() <= K:
-        return tgt
-    areas = tgt.get("areas", None)
-    if isinstance(areas, torch.Tensor) and areas.numel() == classes.numel():
-        idx = torch.argsort(areas, descending=True)[:K]
-    else:
-        idx = torch.arange(K, device=classes.device)
-    return {
-        "classes": classes[idx],
-        "coords": coords[idx],
-        "areas": areas[idx]
-        if isinstance(areas, torch.Tensor) and areas.numel() == classes.numel()
-        else areas,
-    }
-
-
 class FrozenSlotExtractor(nn.Module):
     """The frozen DynaProto path needed to obtain corrected slots."""
 
-    def __init__(self, model: nn.Module, microbatch_size: int = 16):
+    def __init__(self, model: nn.Module, microbatch_size: int = 0):
         super().__init__()
         self.encoder = model.encoder
         self.initializer = model.initializer
@@ -487,11 +492,11 @@ class FrozenSlotExtractor(nn.Module):
                 f"got {tuple(encoder_in.shape)}"
             )
 
-        with torch.cuda.amp.autocast(enabled=encoder_in.is_cuda):
-            encoder_output = self.encoder(encoder_in)
-            initial_slots = self.initializer(batch_size=int(encoder_in.shape[0]))
-            processor_output = self.processor(initial_slots, encoder_output["features"])
-            slots = processor_output["state"]
+        # Match the August run: extract the entire batch in FP32, without autocast.
+        encoder_output = self.encoder(encoder_in)
+        initial_slots = self.initializer(batch_size=int(encoder_in.shape[0]))
+        processor_output = self.processor(initial_slots, encoder_output["features"])
+        slots = processor_output["state"]
 
         if slots.ndim == 4 and slots.shape[1] == 1:
             slots = slots[:, 0]
@@ -511,10 +516,19 @@ class FrozenSlotExtractor(nn.Module):
         )
 
 
-def load_frozen_slot_extractor(settings_path, checkpoint_path, *, device, microbatch_size=16):
+def load_frozen_slot_extractor(settings_path, checkpoint_path, *, device, microbatch_size=0):
     """Restore the frozen slot path directly from a trained DynaProto checkpoint."""
-    config = configuration.load_config(Path(settings_path))
+    # Historical settings include training-only fields removed from the current schema.
+    config = OmegaConf.load(Path(settings_path))
     model_config = deepcopy(config.model)
+    if model_config.get("model_variant", "default") != "default":
+        raise ValueError("Set prediction expects a standard DynaProto slot model.")
+    if not model_config.get("use_predictor", True):
+        model_config.predictor = None
+    # The loss and decoder are not used for probing. Keep model construction order,
+    # but avoid requiring obsolete contrastive losses from historical settings.
+    model_config.losses = {"mse": {"name": "MSELoss"}}
+    model_config.loss_weights = None
     model_config.load_weights = None
     model_config.encoder.backbone.pretrained = False
     model_config.encoder.backbone.checkpoint_path = None
@@ -597,7 +611,7 @@ def evaluate_metrics(
     *,
     device: torch.device,
     num_classes: int = NUM_CLASSES,
-    max_batches: int = 200,
+    max_batches: int = 0,
 ) -> Dict[str, float]:
     slot_model.eval()
     probe.eval()
@@ -609,6 +623,7 @@ def evaluate_metrics(
     # R2 aggregates: (n, sum_y, sum_y2, sse)
     r2_x = torch.zeros(4, dtype=torch.float64, device=device)
     r2_y = torch.zeros(4, dtype=torch.float64, device=device)
+    image_counts = torch.zeros(2, dtype=torch.long, device=device)  # total, valid
 
     for bi, (imgs, targets) in enumerate(loader):
         if max_batches > 0 and bi >= max_batches:
@@ -620,6 +635,8 @@ def evaluate_metrics(
             for i, t in enumerate(targets)
             if isinstance(t.get("classes", None), torch.Tensor) and t["classes"].numel() > 0
         ]
+        image_counts[0] += len(targets)
+        image_counts[1] += len(valid_idx)
         if not valid_idx:
             continue
         if len(valid_idx) != int(imgs.shape[0]):
@@ -632,15 +649,11 @@ def evaluate_metrics(
 
         B = imgs.shape[0]
         for b in range(B):
-            K = int(cls_b.shape[1])
-            t = _cap_target_to_K(
-                {
-                    "classes": targets[b]["classes"].to(device),
-                    "coords": targets[b]["coords"].to(device),
-                    "areas": targets[b].get("areas", torch.zeros(0, dtype=torch.long)).to(device),
-                },
-                K,
-            )
+            t = {
+                "classes": targets[b]["classes"].to(device),
+                "coords": targets[b]["coords"].to(device),
+                "areas": targets[b].get("areas", torch.zeros(0, dtype=torch.long)).to(device),
+            }
             tgt_cls = t["classes"]
             tgt_xy = t["coords"]
             if tgt_cls.numel() == 0:
@@ -687,6 +700,7 @@ def evaluate_metrics(
         dist.all_reduce(top5_ok, op=dist.ReduceOp.SUM)
         dist.all_reduce(r2_x, op=dist.ReduceOp.SUM)
         dist.all_reduce(r2_y, op=dist.ReduceOp.SUM)
+        dist.all_reduce(image_counts, op=dist.ReduceOp.SUM)
 
     present = total_per_c > 0
     if bool(present.any().item()):
@@ -712,6 +726,9 @@ def evaluate_metrics(
         return float(1.0 - sse / sst)
 
     return {
+        "num_images_total": int(image_counts[0].item()),
+        "num_images_valid": int(image_counts[1].item()),
+        "num_images_skipped": int((image_counts[0] - image_counts[1]).item()),
         "top1_macro": top1_macro,
         "top5_macro": top5_macro,
         "r2x": _r2_from_aggr(r2_x),
@@ -758,15 +775,11 @@ def eval_val_loss_sum_count(
 
         B = imgs.shape[0]
         for b in range(B):
-            K = int(cls_b.shape[1])
-            t = _cap_target_to_K(
-                {
-                    "classes": targets[b]["classes"].to(device),
-                    "coords": targets[b]["coords"].to(device),
-                    "areas": targets[b].get("areas", torch.zeros(0, dtype=torch.long)).to(device),
-                },
-                K,
-            )
+            t = {
+                "classes": targets[b]["classes"].to(device),
+                "coords": targets[b]["coords"].to(device),
+                "areas": targets[b].get("areas", torch.zeros(0, dtype=torch.long)).to(device),
+            }
             tgt_cls = t["classes"]
             tgt_xy = t["coords"]
             if tgt_cls.numel() == 0:
@@ -845,15 +858,10 @@ def train_probe(
             cls_b, xy_b_std = probe(slots)
             losses: List[torch.Tensor] = []
             for b, target in enumerate(targets):
-                K = int(cls_b.shape[1])
-                target = _cap_target_to_K(
-                    {
-                        "classes": target["classes"].to(device),
-                        "coords": target["coords"].to(device),
-                        "areas": target.get("areas", torch.zeros(0, dtype=torch.long)).to(device),
-                    },
-                    K,
-                )
+                target = {
+                    "classes": target["classes"].to(device),
+                    "coords": target["coords"].to(device),
+                }
                 tgt_xy_std = (target["coords"] - mean_xy) / std_xy
                 image_loss, _ = hungarian_match_and_loss(
                     cls_b[b], xy_b_std[b], target["classes"], tgt_xy_std
@@ -918,18 +926,6 @@ def _maybe_subset(ids: List[int], n: int) -> List[int]:
     return ids[: int(n)]
 
 
-def _valid_image_ids(coco: COCO) -> List[int]:
-    valid_categories = set(CAT_LIST[1:])
-    valid_ids = {
-        int(ann["image_id"])
-        for ann in coco.anns.values()
-        if not bool(ann.get("iscrowd", 0))
-        and int(ann.get("category_id", 0)) in valid_categories
-        and float(ann.get("area", 0.0)) > 0.0
-    }
-    return [int(img_id) for img_id in sorted(coco.imgs.keys()) if int(img_id) in valid_ids]
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="COCO set prediction probing using DynaProto slots")
     parser.add_argument("--settings", required=True, help="DynaProto settings.yaml")
@@ -951,7 +947,7 @@ def main() -> None:
 
     # object selection
     parser.add_argument(
-        "--take_topk", type=int, default=6, help="Keep largest-k objects; 0 disables"
+        "--take_topk", type=int, default=0, help="Keep largest-k objects; 0 disables"
     )
     parser.add_argument("--all_objects", action="store_true", help="Disable take_topk")
     parser.add_argument("--allobj", action="store_true", help="Alias for --all_objects")
@@ -970,23 +966,28 @@ def main() -> None:
     parser.add_argument("--min_area", type=int, default=1)
 
     # dataloading
-    parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument(
+        "--batch_size",
+        type=int,
+        default=64,
+        help="Global batch size across all DDP ranks; must be divisible by WORLD_SIZE",
+    )
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument(
         "--slot_microbatch",
         type=int,
-        default=16,
-        help="Frozen encoder microbatch size; the probe still uses --batch_size",
+        default=0,
+        help="Frozen encoder microbatch size; 0 uses the whole per-rank batch (August default)",
     )
 
     # probe
     parser.add_argument("--probe_type", choices=["linear", "mlp"], default="mlp")
     parser.add_argument("--probe_hidden", type=int, default=256)
-    parser.add_argument("--max_steps", type=int, default=3000)
+    parser.add_argument("--max_steps", type=int, default=15000)
     parser.add_argument("--learning_rate", type=float, default=1e-3)
     parser.add_argument("--log_every", type=int, default=50)
     parser.add_argument("--val_every", type=int, default=200)
-    parser.add_argument("--val_batches", type=int, default=200)
+    parser.add_argument("--val_batches", type=int, default=0)
     parser.add_argument("--test_batches", type=int, default=0, help="0 evaluates every test batch")
     parser.add_argument("--out", default="probe_best_coco.pth")
 
@@ -994,7 +995,15 @@ def main() -> None:
 
     device = torch.device(args.device)
     device = _setup_distributed(device)
-    _, rank, local_rank = _dist_info() if _is_dist() else (1, 0, 0)
+    world_size, rank, local_rank = _dist_info() if _is_dist() else (1, 0, 0)
+    global_batch_size = int(args.batch_size)
+    per_rank_batch_size = _per_rank_batch_size(global_batch_size, world_size)
+    if _is_main():
+        print(f"probe_config={vars(args)}")
+        print(
+            f"batch_size_global={global_batch_size} "
+            f"batch_size_per_rank={per_rank_batch_size} world_size={world_size}"
+        )
 
     # Important: keep train/val image-id selection identical across ranks.
     # Use a rank-independent RNG for dataset subsampling; use rank-offset seeds for everything else.
@@ -1017,9 +1026,11 @@ def main() -> None:
     coco_train = COCO(
         os.path.join(args.coco_root, "annotations", f"instances_{args.train_split}{args.year}.json")
     )
-    train_ids_all = _valid_image_ids(coco_train)
+    train_ids_all = sorted(list(coco_train.imgs.keys()))
     rng = random.Random(data_seed)
     rng.shuffle(train_ids_all)
+    if int(args.train_size) <= 0 or int(args.val_size) <= 0:
+        raise ValueError("--train_size and --val_size must both be positive")
     if args.val_split == args.train_split:
         required = int(args.train_size) + int(args.val_size)
         if required > len(train_ids_all):
@@ -1036,7 +1047,7 @@ def main() -> None:
                 args.coco_root, "annotations", f"instances_{args.val_split}{args.year}.json"
             )
         )
-        val_ids_all = _valid_image_ids(coco_val)
+        val_ids_all = sorted(list(coco_val.imgs.keys()))
         rng_val = random.Random(data_seed + 1)
         rng_val.shuffle(val_ids_all)
         val_ids = _maybe_subset(val_ids_all, int(args.val_size))
@@ -1044,7 +1055,10 @@ def main() -> None:
     coco_test = COCO(
         os.path.join(args.coco_root, "annotations", f"instances_{args.test_split}{args.year}.json")
     )
-    test_ids = _maybe_subset(_valid_image_ids(coco_test), int(args.test_size))
+    test_ids_all = sorted(list(coco_test.imgs.keys()))
+    rng_test = random.Random(data_seed + 1)
+    rng_test.shuffle(test_ids_all)
+    test_ids = _maybe_subset(test_ids_all, int(args.test_size))
 
     ds_train = COCOPropertyDataset(
         coco_root=args.coco_root,
@@ -1056,6 +1070,7 @@ def main() -> None:
         cap_to_K=cap_to_K,
         ignore_overlaps=bool(int(args.ignore_overlaps)),
         min_area=args.min_area,
+        retry=20,
         coco=coco_train,
     )
     ds_val = COCOPropertyDataset(
@@ -1068,6 +1083,7 @@ def main() -> None:
         cap_to_K=cap_to_K,
         ignore_overlaps=bool(int(args.ignore_overlaps)),
         min_area=args.min_area,
+        retry=1,
         coco=coco_val,
     )
     ds_test = COCOPropertyDataset(
@@ -1080,12 +1096,13 @@ def main() -> None:
         cap_to_K=cap_to_K,
         ignore_overlaps=bool(int(args.ignore_overlaps)),
         min_area=args.min_area,
+        retry=1,
         coco=coco_test,
     )
     if _is_main():
         print(
-            f"dataset sizes: train={len(ds_train)} heldout_val={len(ds_val)} "
-            f"test={len(ds_test)} ({args.test_split}{args.year})"
+            f"dataset_sizes train={len(ds_train)} "
+            f"probe_val={len(ds_val)} final_val={len(ds_test)}"
         )
 
     train_sampler = None
@@ -1098,7 +1115,7 @@ def main() -> None:
 
     loader_train = DataLoader(
         ds_train,
-        batch_size=int(args.batch_size),
+        batch_size=per_rank_batch_size,
         shuffle=(train_sampler is None),
         sampler=train_sampler,
         num_workers=int(args.num_workers),
@@ -1108,20 +1125,20 @@ def main() -> None:
     )
     loader_val = DataLoader(
         ds_val,
-        batch_size=int(args.batch_size),
+        batch_size=per_rank_batch_size,
         shuffle=False,
         sampler=val_sampler,
-        num_workers=max(0, int(args.num_workers) // 2),
+        num_workers=max(1, int(args.num_workers) // 2),
         pin_memory=True,
         collate_fn=collate_varlen,
         drop_last=False,
     )
     loader_test = DataLoader(
         ds_test,
-        batch_size=int(args.batch_size),
+        batch_size=per_rank_batch_size,
         shuffle=False,
         sampler=test_sampler,
-        num_workers=max(0, int(args.num_workers) // 2),
+        num_workers=max(1, int(args.num_workers) // 2),
         pin_memory=True,
         collate_fn=collate_varlen,
         drop_last=False,
@@ -1135,9 +1152,10 @@ def main() -> None:
 
     # infer slot dim
     with torch.no_grad():
-        if len(ds_val) == 0:
-            raise ValueError("The probe validation set is empty.")
-        x0 = ds_val[0][0].unsqueeze(0).to(device)
+        # Preserve the original DataLoader iteration before probe initialization:
+        # constructing an iterator consumes a torch RNG seed even without shuffling.
+        x0, _ = next(iter(loader_test))
+        x0 = x0.to(device)
         slots0 = extract_slots(model, x0)
         slot_dim = int(slots0.shape[-1])
         num_slots = int(slots0.shape[-2])

@@ -20,10 +20,15 @@ Follow the [dataset preparation instructions](https://github.com/martius-lab/slo
 bash train_ytvis2021.sh
 bash train_movic.sh
 bash train_movie.sh
-bash set_prediction/train.sh /path/to/run
 ```
 
 **Set Prediction**
+
+We train an MLP probe on frozen DynaProto slots to predict COCO object categories and centroids.
+
+```bash
+bash set_prediction/train.sh /path/to/run
+```
 
 For questions about set prediction experiments, please contact [theqianwang (Priqin Xu)](https://github.com/theqianwang).
 
